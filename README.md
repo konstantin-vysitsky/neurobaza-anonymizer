@@ -2,14 +2,16 @@
 
 Простое окно для Windows, которое локально маскирует персональные данные в документах. Внутри — открытый движок [docs-masked](https://github.com/kpshinnik/docs_masked). Консоль и установка Python не нужны.
 
-**[Скачать Анонимизатор.exe](https://github.com/konstantin-vysitsky/neurobaza-anonymizer/releases/latest/download/Анонимизатор.exe)**  
-[Скачать ZIP с инструкцией, исходником и лицензиями](https://github.com/konstantin-vysitsky/neurobaza-anonymizer/releases/latest/download/Анонимизатор-просто.zip) · [Как пользоваться](<./Как пользоваться.txt>)
+**[Скачать программу для Windows — Anonymizer.exe](https://github.com/konstantin-vysitsky/neurobaza-anonymizer/releases/latest/download/Anonymizer.exe)**  
+[Скачать ZIP с инструкцией, исходником и лицензиями — Anonymizer-Prosto.zip](https://github.com/konstantin-vysitsky/neurobaza-anonymizer/releases/latest/download/Anonymizer-Prosto.zip) · [Как пользоваться](<./Как пользоваться.txt>)
+
+В релизе имена файлов записаны латиницей, чтобы ссылки работали надёжно. Внутри ZIP программа по-прежнему называется «Анонимизатор.exe».
 
 ![Окно анонимизатора](<./Скриншот.png>)
 
 ## Как работает
 
-1. Откройте `Анонимизатор.exe`.
+1. Откройте скачанный EXE.
 2. Перетащите в окно один или несколько документов либо нажмите «Выбрать файлы…». Файлы можно перетащить и на значок EXE в проводнике.
 3. Выберите папку для результата. По умолчанию — `Документы\Нейробаза-анонимизатор`.
 4. Нажмите «Замаскировать документы».
@@ -78,6 +80,6 @@ import_error=None
 ## Контрольные суммы (v1.0.0)
 
 ```text
-EA95287AC65946A33487DD529624BC9F931FF860182F22AB9532D5E54BE1952B  Анонимизатор.exe
-13C370E1F336B77BB47D1053283B0F93F34B8ACBD3A6AD6A55D18C90FDA6379B  Анонимизатор-просто.zip
+EA95287AC65946A33487DD529624BC9F931FF860182F22AB9532D5E54BE1952B  Anonymizer.exe
+13C370E1F336B77BB47D1053283B0F93F34B8ACBD3A6AD6A55D18C90FDA6379B  Anonymizer-Prosto.zip
 ```
