@@ -119,10 +119,19 @@ class AnonymizerApp:
     # --------------------------------------------------------------- window
     def _setup_window(self):
         self.root.title(APP_NAME)
-        sw, sh = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
-        w, h = min(900, max(780, sw - 40)), min(760, max(680, sh - 70))
-        self.root.geometry(f"{w}x{h}")
-        self.root.minsize(min(780, w), min(680, h))
+        # Tk измеряет шрифты в пунктах и сам пересчитывает их в пиксели по DPI.
+        # Размеры окна и отступы задаём в пикселях, поэтому их масштабируем руками.
+        self.scale = max(1.0, self.root.winfo_fpixels("1i") / 96.0)
+        px = self._px
+        wx, wy, ww, wh = self._work_area()
+        margin = px(4)
+        chrome_h = px(38)  # заголовок и рамка окна Windows
+        w = min(px(940), max(px(600), ww - 2 * margin))
+        h = min(px(790), max(px(440), wh - 2 * margin - chrome_h))
+        x = wx + max(0, (ww - w) // 2)
+        y = wy + max(0, (wh - h - chrome_h) // 2)
+        self.root.geometry(f"{w}x{h}+{x}+{y}")
+        self.root.minsize(min(px(760), w), min(px(620), h))
         self.root.configure(bg=BG)
         try:
             self.root.iconbitmap(str(resource_path("icon.ico")))
@@ -133,6 +142,23 @@ class AnonymizerApp:
         for a in args:
             self._add_path(norm(a), quiet=True)
 
+    def _px(self, value):
+        return max(1, round(value * self.scale))
+
+    def _work_area(self):
+        """Рабочий стол без панели задач, в физических пикселях."""
+        if sys.platform == "win32":
+            try:
+                import ctypes
+                from ctypes import wintypes
+                rect = wintypes.RECT()
+                if ctypes.windll.user32.SystemParametersInfoW(
+                        0x0030, 0, ctypes.byref(rect), 0):
+                    return rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top
+            except Exception:
+                pass
+        return 0, 0, self.root.winfo_screenwidth(), self.root.winfo_screenheight()
+
     def _label(self, parent, text, size=11, weight="normal", color=INK, **kw):
         return tk.Label(parent, text=text, font=(FONT, size, weight), fg=color,
                         bg=kw.pop("bg", BG), **kw)
@@ -141,27 +167,53 @@ class AnonymizerApp:
         b = tk.Button(parent, text=text, command=command, font=(FONT, 10),
                       bg=WHITE, fg=INK, activebackground=LAV, activeforeground=INK,
                       relief="flat", bd=0, highlightthickness=1,
-                      highlightbackground="#D9CEEF", padx=12, pady=6,
+                      highlightbackground="#D9CEEF",
+                      padx=self._px(12), pady=self._px(6),
                       cursor="hand2")
         return b
 
     # ------------------------------------------------------------------ UI
     def _build_ui(self):
-        wrap = tk.Frame(self.root, bg=BG)
-        wrap.pack(fill="both", expand=True, padx=32, pady=(14, 10))
+        px = self._px
+        # Прокрутка нужна только на невысоких экранах или при крупном масштабе.
+        scroller = tk.Frame(self.root, bg=BG)
+        scroller.pack(fill="both", expand=True)
+        scroller.rowconfigure(0, weight=1)
+        scroller.columnconfigure(0, weight=1)
+        self.scroll_canvas = tk.Canvas(scroller, bg=BG, highlightthickness=0, bd=0,
+                                       yscrollincrement=px(30))
+        self.scroll_canvas.grid(row=0, column=0, sticky="nsew")
+        self.scrollbar = ttk.Scrollbar(scroller, orient="vertical",
+                                       command=self.scroll_canvas.yview)
+        self.scrollbar.grid(row=0, column=1, sticky="ns")
+        self.scroll_canvas.configure(yscrollcommand=self.scrollbar.set)
+
+        self.scroll_body = tk.Frame(self.scroll_canvas, bg=BG)
+        self.scroll_window = self.scroll_canvas.create_window(
+            (0, 0), window=self.scroll_body, anchor="nw")
+        self.scroll_body.bind(
+            "<Configure>",
+            lambda _e: self.scroll_canvas.configure(
+                scrollregion=self.scroll_canvas.bbox("all")))
+        self.scroll_canvas.bind("<Configure>", self._on_canvas_configure)
+        self.root.bind_all("<MouseWheel>", self._on_mousewheel, add="+")
+        self.root.after_idle(self._sync_scrollbar)
+
+        wrap = tk.Frame(self.scroll_body, bg=BG)
+        wrap.pack(fill="both", expand=True, padx=px(32), pady=(px(14), px(10)))
         wrap.columnconfigure(0, weight=1)
 
         self._label(wrap, "НЕЙРОБАЗА 2.0  ·  М3-У2", 9, "bold", PURPLE).grid(
             row=0, column=0, sticky="w")
         self._label(wrap, "Анонимизатор документов", 25, "bold").grid(
-            row=1, column=0, sticky="w", pady=(4, 0))
+            row=1, column=0, sticky="w", pady=(px(4), 0))
         self._label(wrap,
                     "Локально. Оригиналы не меняются. В модель уходят только плашки.",
-                    11, color=MUTED).grid(row=2, column=0, sticky="w", pady=(4, 10))
+                    11, color=MUTED).grid(row=2, column=0, sticky="w", pady=(px(4), px(10)))
 
         # --- drop zone ---------------------------------------------------
         self.drop = tk.Frame(wrap, bg=LAV, highlightthickness=1,
-                             highlightbackground="#CBB7F0", height=102)
+                             highlightbackground="#CBB7F0", height=px(102))
         self.drop.grid(row=3, column=0, sticky="ew")
         self.drop.grid_propagate(False)
         self.drop.columnconfigure(0, weight=1)
@@ -169,12 +221,12 @@ class AnonymizerApp:
 
         self.drop_title = self._label(self.drop, "Перетащите сюда документы", 16, "bold",
                                       INK, bg=LAV)
-        self.drop_title.grid(row=0, column=0, pady=(13, 0))
+        self.drop_title.grid(row=0, column=0, pady=(px(13), 0))
         self.drop_sub = self._label(
             self.drop,
             "или нажмите, чтобы выбрать файлы · Word, Excel, PDF, CSV, TXT",
             10, color=MUTED, bg=LAV)
-        self.drop_sub.grid(row=1, column=0, pady=(2, 13))
+        self.drop_sub.grid(row=1, column=0, pady=(px(2), px(13)))
 
         for w in (self.drop, self.drop_title, self.drop_sub):
             w.bind("<Button-1>", lambda _e: self.choose_files())
@@ -192,11 +244,11 @@ class AnonymizerApp:
 
         # --- file list ---------------------------------------------------
         files_head = tk.Frame(wrap, bg=BG)
-        files_head.grid(row=4, column=0, sticky="ew", pady=(12, 4))
+        files_head.grid(row=4, column=0, sticky="ew", pady=(px(12), px(4)))
         self.files_label = self._label(files_head, "Документы", 12, "bold")
         self.files_label.pack(side="left")
         self.count_label = self._label(files_head, " · пока ничего не выбрано", 10, color=MUTED)
-        self.count_label.pack(side="left", padx=(4, 0))
+        self.count_label.pack(side="left", padx=(px(4), 0))
 
         list_frame = tk.Frame(wrap, bg=WHITE, highlightthickness=1,
                               highlightbackground="#D9CEEF")
@@ -207,35 +259,37 @@ class AnonymizerApp:
                                   selectforeground=INK, relief="flat", bd=0,
                                   activestyle="none", highlightthickness=0,
                                   selectmode=tk.EXTENDED)
-        self.listbox.grid(row=0, column=0, sticky="ew", padx=(8, 0), pady=7)
+        self.listbox.grid(row=0, column=0, sticky="ew", padx=(px(8), 0), pady=px(7))
         sb = ttk.Scrollbar(list_frame, orient="vertical", command=self.listbox.yview)
         sb.grid(row=0, column=1, sticky="ns")
         self.listbox.configure(yscrollcommand=sb.set)
 
         btns = tk.Frame(wrap, bg=BG)
-        btns.grid(row=6, column=0, sticky="w", pady=(6, 10))
+        btns.grid(row=6, column=0, sticky="w", pady=(px(6), px(10)))
         self._small_button(btns, "Выбрать файлы…", self.choose_files).pack(side="left")
-        self._small_button(btns, "Убрать выбранные", self.remove_selected).pack(side="left", padx=7)
+        self._small_button(btns, "Убрать выбранные", self.remove_selected).pack(
+            side="left", padx=px(7))
         self._small_button(btns, "Очистить", self.clear_files).pack(side="left")
 
         # --- output folder ----------------------------------------------
         self._label(wrap, "Куда сохранить", 12, "bold").grid(row=7, column=0, sticky="w")
         out_row = tk.Frame(wrap, bg=BG)
-        out_row.grid(row=8, column=0, sticky="ew", pady=(5, 0))
+        out_row.grid(row=8, column=0, sticky="ew", pady=(px(5), 0))
         out_row.columnconfigure(0, weight=1)
         self.out_var = tk.StringVar(value=str(self.out_dir))
         self.out_entry = tk.Entry(out_row, textvariable=self.out_var, font=(FONT, 10),
                                   fg=INK, bg=WHITE, relief="flat", bd=0,
                                   highlightthickness=1, highlightbackground="#D9CEEF",
                                   highlightcolor=PURPLE)
-        self.out_entry.grid(row=0, column=0, sticky="ew", ipady=7)
+        self.out_entry.grid(row=0, column=0, sticky="ew", ipady=px(7))
         self._small_button(out_row, "Выбрать папку…", self.choose_out_dir).grid(
-            row=0, column=1, padx=(8, 0))
+            row=0, column=1, padx=(px(8), 0))
 
         self._label(wrap,
                     "Внутри появятся две папки: «для-агента» — это отдаём модели, "
                     "и «сейфы» — словарь, его модели не показываем.",
-                    10, color=MUTED).grid(row=9, column=0, sticky="w", pady=(5, 12))
+                    10, color=MUTED).grid(row=9, column=0, sticky="w",
+                                          pady=(px(5), px(12)))
 
         # --- action ------------------------------------------------------
         action_row = tk.Frame(wrap, bg=BG)
@@ -245,27 +299,50 @@ class AnonymizerApp:
                                 command=self.start_masking, font=(FONT, 14, "bold"),
                                 bg=PURPLE, fg=WHITE, activebackground=PURPLE_DARK,
                                 activeforeground=WHITE, relief="flat", bd=0,
-                                highlightthickness=0, padx=16, pady=13, cursor="hand2")
+                                highlightthickness=0, padx=px(16), pady=px(13),
+                                cursor="hand2")
         self.go_btn.grid(row=0, column=0, sticky="ew")
         self.open_btn = self._small_button(action_row, "Открыть папку для агента",
                                            self.open_result)
         self.open_btn.configure(state="disabled")
-        self.open_btn.grid(row=0, column=1, padx=(9, 0))
+        self.open_btn.grid(row=0, column=1, padx=(px(9), 0))
 
         self.progress = ttk.Progressbar(wrap, mode="determinate", maximum=100)
-        self.progress.grid(row=11, column=0, sticky="ew", pady=(10, 2))
+        self.progress.grid(row=11, column=0, sticky="ew", pady=(px(10), px(2)))
 
         self.status_var = tk.StringVar(value="Добавьте документы — это всё, что нужно сделать.")
         self.status_label = tk.Label(wrap, textvariable=self.status_var, font=(FONT, 10),
                                       fg=MUTED, bg=BG, justify="left", anchor="w")
-        self.status_label.grid(row=12, column=0, sticky="w", pady=(4, 0))
+        self.status_label.grid(row=12, column=0, sticky="w", pady=(px(4), 0))
 
         tk.Label(wrap,
                  text="Проверяйте результат глазами: инструмент не читает сканы, рукописный текст и картинки.",
                  font=(FONT, 9), fg=MUTED, bg=BG, anchor="w").grid(
-            row=13, column=0, sticky="w", pady=(8, 0))
+            row=13, column=0, sticky="w", pady=(px(8), 0))
 
         self.root.bind("<Escape>", lambda _e: self.root.destroy())
+
+    def _on_canvas_configure(self, event):
+        self.scroll_canvas.itemconfigure(self.scroll_window, width=event.width)
+        self.root.after_idle(self._sync_scrollbar)
+
+    def _sync_scrollbar(self):
+        if not self.scroll_canvas.winfo_exists():
+            return
+        need = self.scroll_body.winfo_reqheight() > self.scroll_canvas.winfo_height() + 1
+        shown = bool(self.scrollbar.winfo_ismapped())
+        if need and not shown:
+            self.scrollbar.grid()
+        elif not need and shown:
+            self.scrollbar.grid_remove()
+            self.scroll_canvas.yview_moveto(0)
+
+    def _on_mousewheel(self, event):
+        if isinstance(event.widget, tk.Listbox) or not event.delta:
+            return
+        if self.scroll_body.winfo_reqheight() <= self.scroll_canvas.winfo_height() + 1:
+            return
+        self.scroll_canvas.yview_scroll(-1 if event.delta > 0 else 1, "units")
 
     # --------------------------------------------------------------- files
     def _add_path(self, path: Path, quiet=False):
@@ -553,12 +630,13 @@ def main():
             import ctypes
             ctypes.windll.shcore.SetProcessDpiAwareness(1)
         except Exception:
-            pass
+            try:
+                ctypes.windll.user32.SetProcessDPIAware()
+            except Exception:
+                pass
     root = TkinterDnD.Tk() if HAS_DND else tk.Tk()
-    try:
-        root.tk.call("tk", "scaling", 1.25)
-    except Exception:
-        pass
+    # Не задавать tk scaling вручную: после включения DPI awareness Tk сам
+    # берёт масштаб из Windows. Фиксированное 1.25 уменьшало шрифты на 125–200%.
     AnonymizerApp(root)
     root.mainloop()
 
