@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import os
 import queue
+import re
 import sys
 import threading
 import traceback
@@ -26,15 +27,21 @@ except Exception:  # запасной вариант: перетаскивани
     HAS_DND = False
 
 try:
-    from pii_shield import MaskConfig, mask_document
+    from pii_shield import MaskConfig, mask_document, unmask_document
+    from pii_shield.documents import open_document
+    from pii_shield.tags import TAG_RE
     MASK_IMPORT_ERROR = None
 except Exception as exc:  # pragma: no cover - показывается в окне
     MaskConfig = None
     mask_document = None
+    unmask_document = None
+    open_document = None
+    TAG_RE = None
     MASK_IMPORT_ERROR = str(exc)
 
 
 APP_NAME = "Анонимизатор документов — Нейробаза 2.0"
+RESTORE_TITLE = "Вернуть исходные данные — Анонимизатор"
 CONFIG_PATH = Path.home() / ".neurobaza_anonymizer.json"
 DEFAULT_OUT = Path.home() / "Documents" / "Нейробаза-анонимизатор"
 
@@ -101,6 +108,49 @@ def unique_outputs(src: Path, out_dir: Path, vault_dir: Path):
     raise FileExistsError("Слишком много результатов с одинаковым именем")
 
 
+def unique_restore_path(src: Path, out_dir: Path) -> Path:
+    """Не перезаписывать старые файлы при обратной подстановке."""
+    base = re.sub(r"\.masked(?: \(\d+\))?$", "", src.stem, flags=re.IGNORECASE)
+    base = base.strip() or src.stem
+    for n in range(1, 1000):
+        tail = "" if n == 1 else f" ({n})"
+        target = out_dir / f"{base}.restored{tail}{src.suffix}"
+        if not target.exists():
+            return target
+    raise FileExistsError("Слишком много файлов с одинаковым именем")
+
+
+def vault_name_from_masked(path: Path) -> str | None:
+    """Имя сейфа для файла вида «договор.masked.docx» или «договор.masked (2).docx»."""
+    m = re.match(r"^(?P<base>.+)\.masked(?: \((?P<copy>\d+)\))?$",
+                 path.stem, re.IGNORECASE)
+    if not m:
+        return None
+    tail = f" ({m.group('copy')})" if m.group("copy") else ""
+    return f"{m.group('base')}{path.suffix}{tail}.vault.json"
+
+
+def find_vault_for(path: Path) -> tuple[Path | None, str]:
+    """Найти сейф рядом с файлом. Возвращает путь и причину выбора."""
+    candidates = [path.parent, path.parent / "сейфы",
+                  path.parent.parent, path.parent.parent / "сейфы"]
+    wanted = vault_name_from_masked(path)
+    if wanted:
+        for folder in candidates:
+            cand = folder / wanted
+            if cand.is_file():
+                return cand.resolve(), "exact"
+    found = set()
+    for folder in candidates:
+        if folder.is_dir():
+            found.update(p.resolve() for p in folder.glob("*.vault.json") if p.is_file())
+    if len(found) == 1:
+        return next(iter(found)), "single"
+    if len(found) > 1:
+        return None, "many"
+    return None, "none"
+
+
 class AnonymizerApp:
     def __init__(self, root: tk.Tk):
         self.root = root
@@ -108,6 +158,7 @@ class AnonymizerApp:
         self.statuses: list[str] = []
         self.busy = False
         self.last_out: Path | None = None
+        self.restore_win = None
         self.config = load_config()
         self.queue: queue.Queue = queue.Queue()
         out = self.config.get("output") or str(DEFAULT_OUT)
@@ -207,9 +258,15 @@ class AnonymizerApp:
             row=0, column=0, sticky="w")
         self._label(wrap, "Анонимизатор документов", 25, "bold").grid(
             row=1, column=0, sticky="w", pady=(px(4), 0))
-        self._label(wrap,
+        sub_row = tk.Frame(wrap, bg=BG)
+        sub_row.grid(row=2, column=0, sticky="ew", pady=(px(4), px(10)))
+        sub_row.columnconfigure(0, weight=1)
+        self._label(sub_row,
                     "Локально. Оригиналы не меняются. В модель уходят только плашки.",
-                    11, color=MUTED).grid(row=2, column=0, sticky="w", pady=(px(4), px(10)))
+                    11, color=MUTED).grid(row=0, column=0, sticky="w")
+        self.restore_btn = self._small_button(sub_row, "Вернуть исходные данные…",
+                                              self.open_restore_window)
+        self.restore_btn.grid(row=0, column=1, padx=(px(12), 0))
 
         # --- drop zone ---------------------------------------------------
         self.drop = tk.Frame(wrap, bg=LAV, highlightthickness=1,
@@ -340,9 +397,19 @@ class AnonymizerApp:
     def _on_mousewheel(self, event):
         if isinstance(event.widget, tk.Listbox) or not event.delta:
             return
+        if event.widget.winfo_toplevel() is not self.root:
+            return
         if self.scroll_body.winfo_reqheight() <= self.scroll_canvas.winfo_height() + 1:
             return
         self.scroll_canvas.yview_scroll(-1 if event.delta > 0 else 1, "units")
+
+    def open_restore_window(self):
+        if self.restore_win is not None and self.restore_win.root.winfo_exists():
+            self.restore_win.root.deiconify()
+            self.restore_win.root.lift()
+            self.restore_win.root.focus_force()
+            return
+        self.restore_win = RestoreWindow(self.root, self)
 
     # --------------------------------------------------------------- files
     def _add_path(self, path: Path, quiet=False):
@@ -598,7 +665,494 @@ class AnonymizerApp:
         if warnings or errors:
             messagebox.showwarning(APP_NAME, msg)
         else:
-            messagebox.showinfo(APP_NAME, msg + "\n\nНажмите «Открыть папку для агента» — там лежат файлы с плашками.")
+            messagebox.showinfo(
+                APP_NAME,
+                msg + "\n\nНажмите «Открыть папку для агента» — там лежат файлы с плашками."
+                "\n\nКогда нейросеть вернёт документ, нажмите «Вернуть исходные данные».")
+
+
+class RestoreWindow:
+    """Отдельное окно: замаскированный файл + сейф -> документ с настоящими данными."""
+
+    def __init__(self, parent: tk.Tk, app: AnonymizerApp):
+        self.app = app
+        self.root = tk.Toplevel(parent)
+        self.root.title(RESTORE_TITLE)
+        self.root.configure(bg=BG)
+        self.root.transient(parent)
+        self.file_path: Path | None = None
+        self.vault_path: Path | None = None
+        self.last_result: Path | None = None
+        self.busy = False
+        self.closed = False
+        self.queue: queue.Queue = queue.Queue()
+        self._setup_window()
+        self._build_ui()
+        self.root.protocol("WM_DELETE_WINDOW", self.close)
+        self.root.bind("<Escape>", lambda _e: self.close())
+        try:
+            self.root.iconbitmap(str(resource_path("icon.ico")))
+        except Exception:
+            pass
+        self.root.after(50, self.root.focus_set)
+
+    def _px(self, value):
+        return self.app._px(value)
+
+    def _label(self, parent, text, size=11, weight="normal", color=INK, **kw):
+        return self.app._label(parent, text, size, weight, color, **kw)
+
+    def _small_button(self, parent, text, command):
+        return self.app._small_button(parent, text, command)
+
+    def _setup_window(self):
+        px = self._px
+        wx, wy, ww, wh = self.app._work_area()
+        margin = px(4)
+        chrome_h = px(38)
+        w = min(px(940), max(px(600), ww - 2 * margin))
+        h = min(px(790), max(px(440), wh - 2 * margin - chrome_h))
+        x = wx + max(0, (ww - w) // 2)
+        y = wy + max(0, (wh - h - chrome_h) // 2)
+        self.root.geometry(f"{w}x{h}+{x}+{y}")
+        self.root.minsize(min(px(760), w), min(px(620), h))
+
+    def _build_ui(self):
+        px = self._px
+        scroller = tk.Frame(self.root, bg=BG)
+        scroller.pack(fill="both", expand=True)
+        scroller.rowconfigure(0, weight=1)
+        scroller.columnconfigure(0, weight=1)
+        self.scroll_canvas = tk.Canvas(scroller, bg=BG, highlightthickness=0, bd=0,
+                                       yscrollincrement=px(30))
+        self.scroll_canvas.grid(row=0, column=0, sticky="nsew")
+        self.scrollbar = ttk.Scrollbar(scroller, orient="vertical",
+                                       command=self.scroll_canvas.yview)
+        self.scrollbar.grid(row=0, column=1, sticky="ns")
+        self.scroll_canvas.configure(yscrollcommand=self.scrollbar.set)
+        self.scroll_body = tk.Frame(self.scroll_canvas, bg=BG)
+        self.scroll_window = self.scroll_canvas.create_window(
+            (0, 0), window=self.scroll_body, anchor="nw")
+        self.scroll_body.bind(
+            "<Configure>",
+            lambda _e: self.scroll_canvas.configure(
+                scrollregion=self.scroll_canvas.bbox("all")))
+        self.scroll_canvas.bind("<Configure>", self._on_canvas_configure)
+        self.root.bind("<MouseWheel>", self._on_mousewheel)
+        self.root.after_idle(self._sync_scrollbar)
+
+        wrap = tk.Frame(self.scroll_body, bg=BG)
+        wrap.pack(fill="both", expand=True, padx=px(32), pady=(px(4), px(2)))
+        wrap.columnconfigure(0, weight=1)
+
+        self._label(wrap, "НЕЙРОБАЗА 2.0  ·  М3-У2", 9, "bold", PURPLE).grid(
+            row=0, column=0, sticky="w")
+        self._label(wrap, "Вернуть исходные данные", 25, "bold").grid(
+            row=1, column=0, sticky="w", pady=(px(4), 0))
+        self._label(wrap,
+                    "Файл после нейросети + сейф → документ с настоящими данными. Всё локально.",
+                    11, color=MUTED).grid(row=2, column=0, sticky="w", pady=(px(4), px(10)))
+
+        # --- файл --------------------------------------------------------
+        self._label(wrap, "1. Файл после нейросети", 12, "bold").grid(
+            row=3, column=0, sticky="w")
+        file_row = tk.Frame(wrap, bg=BG)
+        file_row.grid(row=4, column=0, sticky="ew", pady=(px(5), 0))
+        file_row.columnconfigure(0, weight=1)
+        self.file_var = tk.StringVar()
+        self.file_entry = self._readonly_entry(file_row, self.file_var)
+        self.file_entry.grid(row=0, column=0, sticky="ew", ipady=px(7))
+        self._small_button(file_row, "Выбрать файл…", self.choose_file).grid(
+            row=0, column=1, padx=(px(8), 0))
+        self._label(wrap,
+                    "Можно перетащить файл в это окно. Word, Excel, PDF, TXT, MD и другие.",
+                    9, color=MUTED).grid(row=5, column=0, sticky="w", pady=(px(5), px(8)))
+
+        # --- сейф --------------------------------------------------------
+        self._label(wrap, "2. Сейф (словарь)", 12, "bold").grid(
+            row=6, column=0, sticky="w")
+        vault_row = tk.Frame(wrap, bg=BG)
+        vault_row.grid(row=7, column=0, sticky="ew", pady=(px(5), 0))
+        vault_row.columnconfigure(0, weight=1)
+        self.vault_var = tk.StringVar()
+        self.vault_entry = self._readonly_entry(vault_row, self.vault_var)
+        self.vault_entry.grid(row=0, column=0, sticky="ew", ipady=px(7))
+        self._small_button(vault_row, "Выбрать сейф…", self.choose_vault).grid(
+            row=0, column=1, padx=(px(8), 0))
+        self.vault_hint_var = tk.StringVar(
+            value="Сейф — файл .vault.json из папки «сейфы». Его нельзя отдавать нейросети.")
+        self.vault_hint = self._label(wrap, "", 9, color=MUTED,
+                                      textvariable=self.vault_hint_var)
+        self.vault_hint.grid(row=8, column=0, sticky="w", pady=(px(5), px(8)))
+
+        # --- способ обратной подстановки --------------------------------
+        self._label(wrap, "3. Как вернуть", 12, "bold").grid(
+            row=9, column=0, sticky="w")
+        self.mode_var = tk.StringVar(value="canonical")
+        self.mode_buttons = {}
+        self.mode_titles = {
+            "canonical": "После нейросети",
+            "sequential": "Точная копия замаскированного файла",
+        }
+        self._mode_button(wrap, "canonical").grid(
+            row=10, column=0, sticky="w", pady=(px(5), 0))
+        self._mode_desc(wrap, "Ответ мог измениться. Вместо каждой плашки подставится основная форма "
+                              "(например, имя в именительном падеже).", "canonical").grid(
+            row=11, column=0, sticky="w", padx=(px(14), 0), pady=(0, px(2)))
+        self._mode_button(wrap, "sequential").grid(
+            row=12, column=0, sticky="w", pady=(px(4), 0))
+        self._mode_desc(wrap, "Каждое вхождение вернётся ровно в том виде, как было до маскировки.",
+                        "sequential").grid(
+            row=13, column=0, sticky="w", padx=(px(14), 0), pady=(0, px(4)))
+
+        # --- куда сохранить ---------------------------------------------
+        self._label(wrap, "4. Куда сохранить", 12, "bold").grid(
+            row=14, column=0, sticky="w")
+        out_row = tk.Frame(wrap, bg=BG)
+        out_row.grid(row=15, column=0, sticky="ew", pady=(px(5), 0))
+        out_row.columnconfigure(0, weight=1)
+        self.out_var = tk.StringVar(
+            value=str(Path.home() / "Documents" / "Нейробаза-восстановлено"))
+        self.out_entry = self._readonly_entry(out_row, self.out_var, editable=True)
+        self.out_entry.grid(row=0, column=0, sticky="ew", ipady=px(7))
+        self._small_button(out_row, "Выбрать папку…", self.choose_out_dir).grid(
+            row=0, column=1, padx=(px(8), 0))
+        self._label(wrap,
+                    "Создастся новый файл с пометкой .restored. Старые файлы не перезаписываются.",
+                    9, color=MUTED).grid(row=16, column=0, sticky="w", pady=(px(5), px(12)))
+
+        # --- действие ----------------------------------------------------
+        action_row = tk.Frame(wrap, bg=BG)
+        action_row.grid(row=17, column=0, sticky="ew")
+        action_row.columnconfigure(0, weight=1)
+        self.go_btn = tk.Button(action_row, text="Вернуть исходные данные",
+                                command=self.start_restore, font=(FONT, 14, "bold"),
+                                bg=PURPLE, fg=WHITE, activebackground=PURPLE_DARK,
+                                activeforeground=WHITE, relief="flat", bd=0,
+                                highlightthickness=0, padx=px(16), pady=px(13),
+                                cursor="hand2")
+        self.go_btn.grid(row=0, column=0, sticky="ew")
+        self.open_btn = self._small_button(action_row, "Открыть папку с результатом",
+                                           self.open_result)
+        self.open_btn.configure(state="disabled")
+        self.open_btn.grid(row=0, column=1, padx=(px(9), 0))
+
+        self.status_var = tk.StringVar(value="Выберите файл и сейф — этого достаточно.")
+        self.status_label = self._label(wrap, "", 10, color=MUTED,
+                                        textvariable=self.status_var, anchor="w",
+                                        justify="left")
+        self.status_label.grid(row=18, column=0, sticky="w", pady=(px(9), 0))
+        self._label(wrap,
+                    "Плашки, которых нет в сейфе, останутся в тексте. Результат проверяйте глазами.",
+                    9, color=MUTED).grid(row=19, column=0, sticky="w", pady=(px(8), 0))
+
+        if HAS_DND:
+            try:
+                self.root.drop_target_register(DND_FILES)
+                self.root.dnd_bind("<<Drop>>", self._on_drop)
+            except Exception:
+                pass
+
+    def _readonly_entry(self, parent, var, editable=False):
+        e = tk.Entry(parent, textvariable=var, font=(FONT, 10), fg=INK, bg=WHITE,
+                     relief="flat", bd=0, highlightthickness=1,
+                     highlightbackground="#D9CEEF", highlightcolor=PURPLE,
+                     readonlybackground=WHITE)
+        if not editable:
+            e.configure(state="readonly")
+        return e
+
+    def _mode_button(self, parent, value):
+        btn = tk.Button(
+            parent, text=self.mode_titles[value], anchor="w", justify="left",
+            font=(FONT, 11, "bold"), bg=BG, fg=INK, activebackground=LAV,
+            activeforeground=INK, relief="flat", bd=0, highlightthickness=1,
+            highlightbackground="#E4D7F9", padx=self._px(10), pady=self._px(1),
+            cursor="hand2", command=lambda v=value: self._set_mode(v))
+        self.mode_buttons[value] = btn
+        self._paint_mode(self.mode_var.get())
+        return btn
+
+    def _mode_desc(self, parent, text, value):
+        label = self._label(parent, text, 10, color=MUTED, anchor="w", justify="left")
+        label.configure(cursor="hand2")
+        label.bind("<Button-1>", lambda _e, v=value: self._set_mode(v))
+        return label
+
+    def _paint_mode(self, value):
+        for key, button in getattr(self, "mode_buttons", {}).items():
+            active = key == value
+            button.configure(
+                text=("●  " if active else "○  ") + self.mode_titles[key],
+                bg=LAV2 if active else BG,
+                activebackground=LAV2 if active else LAV,
+                highlightbackground="#B69BEA" if active else "#E4D7F9",
+            )
+
+    def _set_mode(self, value):
+        self.mode_var.set(value)
+        self._paint_mode(value)
+
+    # ------------------------------------------------------------- scrolling
+    def _on_canvas_configure(self, event):
+        self.scroll_canvas.itemconfigure(self.scroll_window, width=event.width)
+        self.root.after_idle(self._sync_scrollbar)
+
+    def _sync_scrollbar(self):
+        if self.closed or not self.scroll_canvas.winfo_exists():
+            return
+        need = self.scroll_body.winfo_reqheight() > self.scroll_canvas.winfo_height() + 1
+        shown = bool(self.scrollbar.winfo_ismapped())
+        if need and not shown:
+            self.scrollbar.grid()
+        elif not need and shown:
+            self.scrollbar.grid_remove()
+            self.scroll_canvas.yview_moveto(0)
+
+    def _on_mousewheel(self, event):
+        if not event.delta:
+            return
+        if self.scroll_body.winfo_reqheight() <= self.scroll_canvas.winfo_height() + 1:
+            return
+        self.scroll_canvas.yview_scroll(-1 if event.delta > 0 else 1, "units")
+
+    # --------------------------------------------------------------- выбор
+    def choose_file(self):
+        chosen = filedialog.askopenfilename(
+            parent=self.root, title="Выберите файл после нейросети",
+            filetypes=[("Документы", "*.docx *.xlsx *.xlsm *.csv *.tsv *.txt *.md *.pdf *.html *.htm *.json"),
+                       ("Все файлы", "*.*")])
+        if chosen:
+            self._set_file(Path(chosen))
+
+    def choose_vault(self):
+        initial = str(self.vault_path.parent) if self.vault_path else None
+        chosen = filedialog.askopenfilename(
+            parent=self.root, title="Выберите сейф docs-masked",
+            initialdir=initial,
+            filetypes=[("Сейф docs-masked", "*.vault.json"), ("JSON", "*.json"),
+                       ("Все файлы", "*.*")])
+        if chosen:
+            self._set_vault(Path(chosen))
+
+    def choose_out_dir(self):
+        initial = self.out_var.get().strip() or None
+        chosen = filedialog.askdirectory(parent=self.root, title="Куда сохранить восстановленный файл",
+                                         initialdir=initial)
+        if chosen:
+            self.out_var.set(chosen)
+
+    def _set_file(self, path: Path):
+        path = norm(path)
+        if not path.is_file():
+            messagebox.showwarning(RESTORE_TITLE, "Файл не найден.")
+            return
+        if path.name.lower().endswith(".vault.json"):
+            self._set_vault(path)
+            messagebox.showinfo(RESTORE_TITLE,
+                                "Это сейф. Я подставил его в поле «Сейф». Теперь выберите файл после нейросети.")
+            return
+        if path.suffix.lower() not in SUPPORTED:
+            messagebox.showwarning(
+                RESTORE_TITLE,
+                f"Файл «{path.name}» этого типа пока не поддерживается.")
+            return
+        self.file_path = path
+        self.file_var.set(str(path))
+        self.vault_path = None
+        self.vault_var.set("")
+        self.last_result = None
+        self.open_btn.configure(state="disabled")
+        default_out = path.parent
+        # Не сохранять настоящие данные обратно в папку для агента.
+        if default_out.name.lower() == "для-агента":
+            default_out = default_out.parent
+        self.out_var.set(str(default_out))
+        self._suggest_vault()
+
+    def _set_vault(self, path: Path, announce=True):
+        path = norm(path)
+        if not path.is_file():
+            messagebox.showwarning(RESTORE_TITLE, "Сейф не найден.")
+            return
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(raw, dict) or "pii_shield" not in raw:
+                raise ValueError
+        except Exception:
+            messagebox.showwarning(
+                RESTORE_TITLE,
+                "Это не похоже на сейф docs-masked. Выберите файл .vault.json из папки «сейфы».")
+            return
+        self.vault_path = path
+        self.vault_var.set(str(path))
+        if announce:
+            self.vault_hint_var.set("Сейф выбран вручную.")
+            self.vault_hint.configure(fg=GREEN)
+
+    def _suggest_vault(self):
+        if not self.file_path:
+            return
+        found, why = find_vault_for(self.file_path)
+        if found:
+            self._set_vault(found, announce=False)
+            if why == "exact":
+                self.vault_hint_var.set(f"Сейф найден рядом: {found.name}")
+                self.vault_hint.configure(fg=GREEN)
+            else:
+                self.vault_hint_var.set(
+                    f"Рядом один сейф: {found.name}. Проверьте, что он от этого документа.")
+                self.vault_hint.configure(fg=AMBER)
+        elif why == "many":
+            self.vault_hint_var.set("Рядом несколько сейфов. Выберите нужный вручную.")
+            self.vault_hint.configure(fg=AMBER)
+        else:
+            self.vault_hint_var.set(
+                "Сейф не найден рядом. Выберите файл .vault.json из папки «сейфы».")
+            self.vault_hint.configure(fg=AMBER)
+
+    def _on_drop(self, event):
+        try:
+            paths = [Path(p) for p in self.root.tk.splitlist(event.data)]
+            files = [p for p in paths if p.is_file() and not p.name.lower().endswith(".vault.json")]
+            vaults = [p for p in paths if p.is_file() and p.name.lower().endswith(".vault.json")]
+            if files:
+                self._set_file(files[0])
+            if vaults:
+                self._set_vault(vaults[-1])
+        except Exception:
+            traceback.print_exc()
+        try:
+            return event.action
+        except Exception:
+            return None
+
+    # -------------------------------------------------------------- запуск
+    def start_restore(self):
+        if self.busy:
+            return
+        if MASK_IMPORT_ERROR or unmask_document is None:
+            messagebox.showerror(RESTORE_TITLE,
+                                 "Не удалось загрузить docs-masked:\n" + str(MASK_IMPORT_ERROR))
+            return
+        if not self.file_path or not self.file_path.is_file():
+            messagebox.showinfo(RESTORE_TITLE,
+                                "Сначала выберите файл после нейросети: перетащите его в окно "
+                                "или нажмите «Выбрать файл…».")
+            return
+        if not self.vault_path or not self.vault_path.is_file():
+            messagebox.showinfo(RESTORE_TITLE,
+                                "Нужен сейф — файл .vault.json из папки «сейфы». "
+                                "Он лежит рядом с результатами маскировки.")
+            return
+        try:
+            out_dir = norm(self.out_var.get().strip())
+        except Exception:
+            messagebox.showerror(RESTORE_TITLE, "Путь для сохранения указан с ошибкой.")
+            return
+        if out_dir.exists() and not out_dir.is_dir():
+            messagebox.showerror(RESTORE_TITLE, "Путь для сохранения — это файл. Выберите папку.")
+            return
+        try:
+            out_dir.mkdir(parents=True, exist_ok=True)
+        except Exception as exc:
+            messagebox.showerror(RESTORE_TITLE, f"Не удалось создать папку для результата:\n{exc}")
+            return
+
+        self.busy = True
+        self.open_btn.configure(state="disabled")
+        self.go_btn.configure(state="disabled", text="Восстанавливаю…")
+        self.status_label.configure(fg=MUTED)
+        self.status_var.set("Восстанавливаю документ…")
+        mode = self.mode_var.get()
+        worker = threading.Thread(target=self._worker,
+                                  args=(self.file_path, self.vault_path, out_dir, mode),
+                                  daemon=True)
+        worker.start()
+        self.root.after(50, self._poll_queue)
+
+    def _poll_queue(self):
+        if self.closed:
+            return
+        try:
+            while True:
+                kind, payload = self.queue.get_nowait()
+                if kind == "done":
+                    self._finish(payload)
+        except queue.Empty:
+            pass
+        if self.busy:
+            self.root.after(50, self._poll_queue)
+
+    def _worker(self, file_path: Path, vault_path: Path, out_dir: Path, mode: str):
+        try:
+            if open_document is None or TAG_RE is None or unmask_document is None:
+                raise RuntimeError(MASK_IMPORT_ERROR or "docs-masked не загружен")
+            doc = open_document(file_path)
+            units = doc.read_units()
+            tag_count = sum(len(TAG_RE.findall(unit)) for unit in units)
+            if tag_count == 0:
+                self.queue.put(("done", {
+                    "error": "В файле не найдено плашек. Выберите файл после маскировки "
+                             "или проверьте, что нейросеть сохранила плашки вида #PERSON_1#."}))
+                return
+            target = unique_restore_path(file_path, out_dir)
+            written, unknown = unmask_document(
+                str(file_path), str(vault_path), out=str(target), mode=mode)
+            self.queue.put(("done", {
+                "written": str(written), "tags": tag_count, "unknown": list(unknown)}))
+        except Exception as exc:
+            msg = str(exc) or type(exc).__name__
+            if "зашифрован" in msg:
+                msg = "Сейф зашифрован паролем. Это окно работает с обычными сейфами без пароля."
+            self.queue.put(("done", {"error": "Не удалось вернуть данные: " + msg}))
+
+    def _finish(self, result):
+        self.busy = False
+        self.go_btn.configure(state="normal", text="Вернуть исходные данные")
+        if "error" in result:
+            self.status_label.configure(fg=RED)
+            self.status_var.set(result["error"])
+            messagebox.showerror(RESTORE_TITLE, result["error"])
+            return
+        written = Path(result["written"])
+        self.last_result = written
+        self.open_btn.configure(state="normal")
+        tags = result.get("tags", 0)
+        unknown = result.get("unknown") or []
+        if unknown:
+            shown = ", ".join(str(u) for u in unknown[:6])
+            if len(unknown) > 6:
+                shown += f" и ещё {len(unknown) - 6}"
+            self.status_label.configure(fg=AMBER)
+            self.status_var.set(
+                f"Готово с замечаниями. Плашек в файле: {tags}; не нашлось в сейфе: {shown}.")
+            messagebox.showwarning(
+                RESTORE_TITLE,
+                f"Файл создан: {written.name}.\n\nПлашек в файле: {tags}. "
+                f"Не нашлось в сейфе: {shown}. Они остались в тексте.\n\n"
+                "Проверьте, тот ли сейф выбран, и посмотрите результат глазами.")
+        else:
+            self.status_label.configure(fg=GREEN)
+            self.status_var.set(
+                f"Готово. Плашек в файле: {tags}. Файл: {written.name}")
+            messagebox.showinfo(
+                RESTORE_TITLE,
+                f"Готово. Плашек в файле: {tags}.\n\nФайл:\n{written}\n\n"
+                "Исходный файл не изменился. Проверьте результат глазами.")
+
+    def open_result(self):
+        if self.last_result and self.last_result.exists():
+            os.startfile(str(self.last_result.parent))
+
+    def close(self):
+        if self.busy:
+            messagebox.showinfo(RESTORE_TITLE, "Дождитесь окончания восстановления.")
+            return
+        self.closed = True
+        if self.app.restore_win is self:
+            self.app.restore_win = None
+        self.root.destroy()
 
 
 def main():
@@ -616,10 +1170,18 @@ def main():
             rep = mask_document(src, out=outdir / "тест.masked.docx",
                                 vault_path=outdir / "тест.vault.json",
                                 cfg=MaskConfig())
-            ok = rep.clean and len(rep.spans) >= 3
+            restored = outdir / "тест.restored.docx"
+            _, unknown = unmask_document(
+                outdir / "тест.masked.docx", outdir / "тест.vault.json",
+                out=str(restored), mode="sequential")
+            restore_ok = (
+                not unknown
+                and open_document(src).read_units() == open_document(restored).read_units()
+            )
+            ok = rep.clean and len(rep.spans) >= 3 and restore_ok
             (outdir / "selftest.txt").write_text(
                 f"ok={ok}\nspans={len(rep.spans)}\nclean={rep.clean}\n"
-                f"has_dnd={HAS_DND}\nimport_error={MASK_IMPORT_ERROR}\n",
+                f"restore={restore_ok}\nhas_dnd={HAS_DND}\nimport_error={MASK_IMPORT_ERROR}\n",
                 encoding="utf-8")
             sys.exit(0 if ok else 1)
         except Exception:
