@@ -77,6 +77,59 @@ def resource_path(name: str) -> Path:
     return Path(base) / name if base else Path(__file__).resolve().parent / name
 
 
+_WINDOW_ICON_HANDLES: list[int] = []
+
+
+def set_window_icon(window):
+    """Поставить окну малую и большую иконки из нужных кадров ICO.
+
+    Tk через iconbitmap загружает один кадр 32×32 и назначает его сразу
+    ICON_SMALL и ICON_BIG. Windows уменьшает его для строки заголовка
+    и маленькой иконки приложения, поэтому она выглядит мыльной. Берём
+    отдельные HICON под текущий DPI: 16×16 и 32×32 при масштабе 100%.
+    """
+    try:
+        window.iconbitmap(str(resource_path("icon.ico")))
+    except Exception:
+        pass
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        window.update_idletasks()
+        hwnd = int(window.wm_frame(), 16)
+        if not hwnd:
+            return
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        user32.LoadImageW.argtypes = [
+            wintypes.HINSTANCE, wintypes.LPCWSTR, wintypes.UINT,
+            ctypes.c_int, ctypes.c_int, wintypes.UINT,
+        ]
+        user32.LoadImageW.restype = wintypes.HANDLE
+        user32.SendMessageW.argtypes = [
+            wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM,
+        ]
+        user32.SendMessageW.restype = ctypes.c_void_p
+        try:
+            dpi = int(user32.GetDpiForWindow(hwnd))
+        except Exception:
+            dpi = 96
+        if dpi <= 0:
+            dpi = 96
+        path = str(resource_path("icon.ico"))
+        for which, logical_size in ((0, 16), (1, 32)):  # ICON_SMALL, ICON_BIG
+            size = max(1, round(logical_size * dpi / 96))
+            hicon = user32.LoadImageW(None, path, 1, size, size, 0x10)  # LR_LOADFROMFILE
+            if not hicon:
+                continue
+            user32.SendMessageW(hwnd, 0x0080, which, hicon)  # WM_SETICON
+            _WINDOW_ICON_HANDLES.append(hicon)
+    except Exception:
+        pass
+
+
 def norm(path: str | os.PathLike) -> Path:
     return Path(path).expanduser().resolve()
 
@@ -165,6 +218,7 @@ class AnonymizerApp:
         self.out_dir = Path(out)
         self._setup_window()
         self._build_ui()
+        set_window_icon(self.root)
         self._refresh_files()
 
     # --------------------------------------------------------------- window
@@ -184,10 +238,6 @@ class AnonymizerApp:
         self.root.geometry(f"{w}x{h}+{x}+{y}")
         self.root.minsize(min(px(760), w), min(px(620), h))
         self.root.configure(bg=BG)
-        try:
-            self.root.iconbitmap(str(resource_path("icon.ico")))
-        except Exception:
-            pass
         # files, переданные перетаскиванием на значок .exe
         args = [a for a in sys.argv[1:] if Path(a).exists()]
         for a in args:
@@ -690,10 +740,7 @@ class RestoreWindow:
         self._build_ui()
         self.root.protocol("WM_DELETE_WINDOW", self.close)
         self.root.bind("<Escape>", lambda _e: self.close())
-        try:
-            self.root.iconbitmap(str(resource_path("icon.ico")))
-        except Exception:
-            pass
+        set_window_icon(self.root)
         self.root.after(50, self.root.focus_set)
 
     def _px(self, value):
@@ -796,12 +843,14 @@ class RestoreWindow:
         }
         self._mode_button(wrap, "canonical").grid(
             row=10, column=0, sticky="w", pady=(px(5), 0))
-        self._mode_desc(wrap, "Ответ мог измениться. Вместо каждой плашки подставится основная форма "
-                              "(например, имя в именительном падеже).", "canonical").grid(
+        self._mode_desc(wrap, "Для ответа нейросети: вместо каждой плашки ставится основная форма "
+                              "(например, ФИО в именительном падеже).",
+                        "canonical").grid(
             row=11, column=0, sticky="w", padx=(px(14), 0), pady=(0, px(2)))
         self._mode_button(wrap, "sequential").grid(
             row=12, column=0, sticky="w", pady=(px(4), 0))
-        self._mode_desc(wrap, "Каждое вхождение вернётся ровно в том виде, как было до маскировки.",
+        self._mode_desc(wrap, "Только для того же .masked-файла без изменений. "
+                              "Вернёт прежний падеж по порядку вхождений.",
                         "sequential").grid(
             row=13, column=0, sticky="w", padx=(px(14), 0), pady=(0, px(4)))
 
